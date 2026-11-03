@@ -19,6 +19,8 @@
 
 #include "process.h"
 
+#include <atomic>
+#include <memory>
 #include <ranges>
 #include <utility>
 
@@ -33,32 +35,41 @@ public:
         , service(serviceFromAppId(_processGroupId, appId))
     {
     }
+
+    class ReadPidsRunnable;
+
     const QString processGroupId;
     const QString appId;
     const KService::Ptr service;
     QList<pid_t> pids;
+
+    // Set when the CGroup is destroyed; shared with pending reads, which may outlive it.
+    const std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
 
     static QString appIdFromCGroup(const QString &cgroup);
     static KService::Ptr serviceFromAppId(const QString &cgroup, const QString &appId);
 
     static QRegularExpression s_appIdFromProcessGroupPattern;
     static QString unescapeName(const QString &cgroupId);
-
-    class ReadPidsRunnable;
 };
 
 class CGroupPrivate::ReadPidsRunnable : public QRunnable
 {
 public:
-    ReadPidsRunnable(QObject *context, const QString &path, std::function<void(QList<pid_t>)> callback)
+    ReadPidsRunnable(QObject *context, const QString &path, std::function<void(QList<pid_t>)> callback, std::shared_ptr<std::atomic_bool> cancelled)
         : m_context(context)
         , m_path(path)
         , m_callback(callback)
+        , m_cancelled(std::move(cancelled))
     {
     }
 
     void run() override
     {
+        if (*m_cancelled) {
+            return;
+        }
+
         QFile pidFile(m_path);
         if (!pidFile.open(QFile::ReadOnly | QIODevice::Text)) {
             return;
@@ -71,9 +82,14 @@ public:
             pids.append(line.toLong());
             line = stream.readLine();
         }
-        // Ensure we call the callback on the thread the context object lives on.
-        if (m_context) {
-            QMetaObject::invokeMethod(m_context, std::bind(m_callback, pids));
+        // Ensure we call the callback on the thread the context object lives on,
+        // and not for a CGroup destroyed while the call was queued.
+        if (m_context && !*m_cancelled) {
+            QMetaObject::invokeMethod(m_context, [callback = m_callback, cancelled = m_cancelled, pids]() {
+                if (!*cancelled) {
+                    callback(pids);
+                }
+            });
         }
     }
 
@@ -81,6 +97,7 @@ private:
     QPointer<QObject> m_context;
     QString m_path;
     std::function<void(QList<pid_t>)> m_callback;
+    const std::shared_ptr<std::atomic_bool> m_cancelled;
 };
 
 class CGroupSystemInformation
@@ -109,6 +126,7 @@ CGroup::CGroup(const QString &id)
 
 CGroup::~CGroup()
 {
+    *d->cancelled = true;
 }
 
 QString KSysGuard::CGroup::id() const
@@ -144,7 +162,7 @@ void CGroup::requestPids(QObject *context, std::function<void(QList<pid_t>)> cal
 void CGroup::requestPidsFromRoot(QObject *context, const QString &fileSystemRoot, std::function<void(QList<pid_t>)> callback)
 {
     QString path = fileSystemRoot + d->processGroupId + QLatin1String("/cgroup.procs");
-    auto readPidsRunnable = new CGroupPrivate::ReadPidsRunnable(context, path, callback);
+    auto readPidsRunnable = new CGroupPrivate::ReadPidsRunnable(context, path, callback, d->cancelled);
     QThreadPool::globalInstance()->start(readPidsRunnable);
 }
 
